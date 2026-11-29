@@ -141,7 +141,7 @@ function ist_ignore_route($route): bool {
   return false;
 }
 function pruefe_monat(array $rows): array {
-  $flags = []; $proTag = [];
+  $flags = [];
   foreach ($rows as $r) {
     $d = date('d.m.Y', strtotime((string) $r['datum']));
     $total = to_int($r['km_d']) + to_int($r['km_p']);
@@ -154,10 +154,19 @@ function pruefe_monat(array $rows): array {
       $flags[] = "$d: Dienstreise „" . mb_substr((string) $r['route'], 0, 30) . '…“ eingetragen, aber 0 km.';
     if ($total > 0 && dauer_min($r['ank'] ?? '') < dauer_min($r['abf'] ?? ''))
       $flags[] = "$d: Ankunft ({$r['ank']}) liegt vor der Abfahrt ({$r['abf']}).";
-    $proTag[(string) $r['datum']][] = (string) ($r['abf'] ?? '');
   }
-  foreach ($proTag as $datum => $abf) if (count($abf) > 1 && count(array_unique($abf)) < count($abf))
-    $flags[] = date('d.m.Y', strtotime($datum)) . ': Mehrere Fahrten mit exakt gleicher Abfahrtszeit.';
+  // Ein Fahrer: Fahrten eines Tages duerfen sich nicht ueberschneiden
+  $tag = [];
+  foreach ($rows as $r) if (to_int($r['km_d']) + to_int($r['km_p']) > 0) $tag[(string) $r['datum']][] = $r;
+  foreach ($tag as $datum => $liste) {
+    if (count($liste) < 2) continue;
+    usort($liste, function ($a, $b) { return dauer_min($a['abf']) <=> dauer_min($b['abf']); });
+    for ($k = 1; $k < count($liste); $k++) {
+      $vorher = $liste[$k - 1]; $ende = dauer_min($vorher['abf']) + dauer_min($vorher['dauer']);
+      if (dauer_min($liste[$k]['abf']) < $ende)
+        $flags[] = date('d.m.Y', strtotime($datum)) . ": Zeitüberschneidung – {$liste[$k]['fahrzeug']} fährt um {$liste[$k]['abf']} los, {$vorher['fahrzeug']} ist bis " . hhmm($ende) . ' unterwegs.';
+    }
+  }
   return $flags;
 }
 // Kilometer bleiben, nur die Fahrzeit wird bei > 100 km/h verlaengert
@@ -416,79 +425,156 @@ function hu_rest_verteilen(array &$jahr, array $refs, int $ziel): void {
     }
   }
 }
-// Fehlende Kilometer bis zur HU als Privatfahrten ueber den Zeitraum verteilen.
-// Dienstfahrten bleiben unveraendert (sonst haetten Monate 3000+ Dienst-km).
-// Tage: zuerst Tage ohne Dienstfahrt dieses Fahrzeugs (bestehende Privat-/Leerzeilen
-// bekommen km dazu, Tage ohne Eintrag eine neue Privatfahrt). Bei grossen Mengen
-// einige Ausfluege (300-800 km) an Wochenenden/Feiertagen, mind. 21 Tage Abstand.
-function hu_privat_dazu(array &$jahr, int $fid, string $name, ?string $von, string $bis, int $km, array &$msg): void {
-  if ($km <= 0) return;
-  $tage = [];
+/* ---------- Ein Fahrer: Fahrten eines Tages duerfen sich zeitlich nie ueberschneiden ---------- */
+// Belegte Zeiten (Minuten) eines Tages ueber ALLE Fahrzeuge, ohne die Zeilen in $ausser
+function belegt(array $jahr, string $datum, array $ausser = []): array {
+  $b = [];
+  $m = (int) substr($datum, 5, 2);
+  foreach (($jahr[$m] ?? []) as $i => $r) {
+    if ($r['datum'] !== $datum || in_array([$m, $i], $ausser, true)) continue;
+    if (to_int($r['km_d']) + to_int($r['km_p']) <= 0) continue;
+    $a = dauer_min($r['abf']); $e = $a + max(dauer_min($r['dauer']), dauer_min($r['ank']) - $a);
+    $b[] = [$a, $e];
+  }
+  return $b;
+}
+// Zeit fuer eine Privatfahrt mit $km, die keine andere Fahrt des Tages schneidet (30 Min Abstand).
+// Rueckgabe [abf, ank, dauer] oder null, wenn der Tag voll ist.
+function freie_privatzeit(array $jahr, string $datum, int $km, bool $gross, array $ausser = []): ?array {
+  $b = belegt($jahr, $datum, $ausser);
+  $dauer = max(min((int) ($km / 70 * 60) + mt_rand(5, 30), 840), 15);
+  $frei = function (int $a) use ($b, $dauer) {
+    if ($a < 5 * 60 || $a + $dauer > 23 * 60 + 59) return false;
+    foreach ($b as [$x, $y]) if ($a < $y + 30 && $a + $dauer + 30 > $x) return false;
+    return true;
+  };
+  $kand = [];
+  for ($k = 0; $k < 12; $k++) $kand[] = $gross ? 6 * 60 + mt_rand(0, 120) : 8 * 60 + mt_rand(0, 600);
+  foreach ($b as [$x, $y]) { $kand[] = $y + 30 + mt_rand(0, 60); $kand[] = $x - 30 - $dauer - mt_rand(0, 60); }
+  foreach ($kand as $a) if ($frei($a)) return [hhmm($a), hhmm($a + $dauer), hhmm($dauer)];
+  return null;
+}
+// Tage im Zeitraum fuer Privatfahrten von $fid einteilen:
+//  A = an dem Tag faehrt sonst niemand (hoechstens leere "Keine Fahrt"-Eintraege, ggf. eigene Privatfahrt)
+//  B = keine Dienstfahrt, aber ein anderes Fahrzeug hat eine Privatfahrt
+//  C = ein ANDERES Fahrzeug hat eine Dienstfahrt (Abend-/Morgenfahrt ohne Ueberschneidung)
+// Tage mit eigener Dienst-/HU-Fahrt oder Arbeitsweg bleiben aussen vor.
+function privat_tage(array $jahr, int $fid, ?string $von, string $bis): array {
+  $t = [];
   foreach ($jahr as $m => $rows) foreach ($rows as $i => $r) {
     $d = (string) $r['datum'];
     if (($von !== null && $d <= $von) || $d >= $bis) continue;
-    $tage[$d] = $tage[$d] ?? ['privat' => null, 'dienst' => false, 'fz' => false];
-    if (to_int($r['fahrzeug_id'], null) !== $fid) continue;
-    $tage[$d]['fz'] = true;
-    if (to_int($r['km_d']) > 0 || strpos((string) $r['route'], '(HU)') !== false || strpos((string) $r['route'], 'Arbeitsweg') !== false) $tage[$d]['dienst'] = true;
-    elseif ($tage[$d]['privat'] === null) $tage[$d]['privat'] = [$m, $i];
+    $t[$d] = $t[$d] ?? ['eigen' => null, 'leer' => null, 'sperre' => false, 'fremdPrivat' => false, 'fremdDienst' => false];
+    $eigen = to_int($r['fahrzeug_id'], null) === $fid;
+    $dienst = to_int($r['km_d']) > 0 || strpos((string) $r['route'], '(HU)') !== false || strpos((string) $r['route'], 'Arbeitsweg') !== false;
+    $km = to_int($r['km_d']) + to_int($r['km_p']);
+    if ($eigen && $dienst) $t[$d]['sperre'] = true;
+    elseif ($eigen) { if ($t[$d]['eigen'] === null) $t[$d]['eigen'] = [$m, $i]; }
+    elseif ($dienst) $t[$d]['fremdDienst'] = true;
+    elseif ($km > 0) $t[$d]['fremdPrivat'] = true;
+    elseif ($t[$d]['leer'] === null) $t[$d]['leer'] = [$m, $i];
   }
-  $kand = array_keys(array_filter($tage, function ($t) { return !$t['dienst']; }));
-  $nurDienst = false;
-  if (!$kand) { $kand = array_keys($tage); $nurDienst = true; }
-  if (!$kand) { $msg[] = "WARNUNG: Keine Tage vor der HU vorhanden – $km km konnten nicht verteilt werden."; return; }
-  sort($kand);
+  $o = ['A' => [], 'B' => [], 'C' => []];
+  foreach ($t as $d => $x) {
+    if ($x['sperre']) continue;
+    $o[$x['fremdDienst'] ? 'C' : ($x['fremdPrivat'] ? 'B' : 'A')][$d] = $x;
+  }
+  foreach ($o as &$l) ksort($l);
+  return $o;
+}
+// $km Privat-km fuer $fid auf Tage verteilen (Summe exakt, keine Ueberschneidungen).
+// Rueckgabe: [anzahl_tage, ausfluege_km, anzahl_ausfluege]
+function privat_km_einplanen(array &$jahr, int $fid, string $name, ?string $von, string $bis, int $km, int $anzGross, int $gMin, int $gMax, int $pMin, int $pMax): array {
+  $P = privat_tage($jahr, $fid, $von, $bis);
   $hol = [];
-  foreach (array_unique(array_map(function ($d) { return (int) substr($d, 0, 4); }, $kand)) as $y) $hol += austria_holidays($y);
+  foreach (array_unique(array_map(function ($d) { return (int) substr($d, 0, 4); }, array_keys($P['A'] + $P['B'] + $P['C']))) as $y) $hol += austria_holidays($y);
   $frei = function ($d) use ($hol) { return (int) date('N', strtotime($d)) >= 6 || isset($hol[$d]); };
-  // Ausfluege
+  // Ausfluege nur an ganz freien Wochenend-/Feiertagen, mind. 21 Tage Abstand
   $gross = [];
-  $anzG = min(8, intdiv($km, 2500));
-  $wkend = array_values(array_filter($kand, $frei)) ?: $kand;
-  $versuche = 0;
-  while (count($gross) < $anzG && $versuche++ < 500) {
-    $d = $wkend[array_rand($wkend)];
-    $ok = true;
+  $wk = array_values(array_filter(array_keys($P['A']), $frei)) ?: array_keys($P['A']);
+  for ($v = 0; count($gross) < $anzGross && $wk && $v < 500; $v++) {
+    $d = $wk[array_rand($wk)]; $ok = true;
     foreach (array_keys($gross) as $x) if (abs(strtotime($d) - strtotime($x)) < 21 * 86400) { $ok = false; break; }
-    if ($ok && array_sum($gross) + 300 <= $km * 0.5) $gross[$d] = min(mt_rand(300, 800), (int) ($km * 0.5) - array_sum($gross));
+    if ($ok && array_sum($gross) + $gMin <= $km) $gross[$d] = min(mt_rand($gMin, max($gMin, $gMax)), $km - array_sum($gross));
   }
   $rest = $km - array_sum($gross);
-  // Rest auf normale Tage: ca. 60 km pro Tag, zufaellig gewichtet, Summe exakt
-  $normal = array_values(array_diff($kand, array_keys($gross)));
-  shuffle($normal);
-  $n = max(1, min(count($normal), (int) ceil($rest / 60)));
-  $wahl = array_slice($normal, 0, $n);
-  $w = []; foreach ($wahl as $d) $w[$d] = mt_rand(50, 150);
-  $sw = array_sum($w) ?: 1; $zu = [];
-  foreach ($w as $d => $x) $zu[$d] = (int) floor($rest * $x / $sw);
-  $diff = $rest - array_sum($zu); $ks = array_keys($zu); $j = 0;
-  while ($diff > 0 && $ks) { $zu[$ks[$j++ % count($ks)]]++; $diff--; }
-  $alle = $zu;
-  foreach ($gross as $d => $x) $alle[$d] = ($alle[$d] ?? 0) + $x;
-  ksort($alle);
-  $neu = 0; $erg = 0;
-  foreach ($alle as $d => $x) {
+  // Tage: zuerst A; nur wenn sonst mehr als 200 km (B) bzw. 250 km (C) pro Tag noetig waeren, weitere Tage
+  $schnitt = max(($pMin + $pMax) / 2, 10);
+  $pool = array_values(array_diff(array_keys($P['A']), array_keys($gross)));
+  foreach (['B' => 200, 'C' => 250] as $kat => $grenze) if ($rest / max(1, count($pool)) > $grenze) $pool = array_merge($pool, array_keys($P[$kat]));
+  shuffle($pool);
+  $n = max(1, min(count($pool), (int) ceil($rest / $schnitt)));
+  $wahl = array_slice($pool, 0, $n);
+  $zu = [];
+  if ($wahl) {
+    $w = []; foreach ($wahl as $d) $w[$d] = mt_rand(max(1, $pMin), max($pMin + 1, $pMax));
+    $sw = array_sum($w);
+    foreach ($w as $d => $x) $zu[$d] = (int) floor($rest * $x / $sw);
+    $diff = $rest - array_sum($zu); $ks = array_keys($zu);
+    for ($j = 0; $diff > 0; $j++, $diff--) $zu[$ks[$j % count($ks)]]++;
+  }
+  $plan = $zu; foreach ($gross as $d => $x) $plan[$d] = $x;
+  ksort($plan);
+  $uebrig = 0; $tage = 0; $eingeplant = [];
+  foreach ($plan as $d => $x) {
     if ($x <= 0) continue;
     $g = isset($gross[$d]);
-    $t = $tage[$d];
-    if ($t['privat'] !== null) {
-      [$m, $i] = $t['privat']; $r = &$jahr[$m][$i];
-      $r['km_p'] = to_int($r['km_p']) + $x;
-      [$r['abf'], $r['ank'], $r['dauer']] = privat_zeiten_frei($r['km_p'], $g);
-      if (in_array(trim((string) $r['route']), ['Keine Fahrt', ''], true)) $r['route'] = $g ? 'Privatfahrt (Ausflug)' : 'Privatfahrt';
-      unset($r); $erg++;
-    } elseif ($nurDienst && $t['fz']) {
-      foreach ($jahr as $m => $rows) foreach ($rows as $i => $r) if ($r['datum'] === $d && to_int($r['fahrzeug_id'], null) === $fid) { $jahr[$m][$i]['km_p'] = to_int($r['km_p']) + $x; $jahr[$m][$i] = korrigiere_geschwindigkeit([$jahr[$m][$i]])[0]; break 2; }
-      $erg++;
+    $info = $P['A'][$d] ?? $P['B'][$d] ?? $P['C'][$d];
+    if ($info['eigen'] !== null) {
+      [$m, $i] = $info['eigen'];
+      $neuKm = to_int($jahr[$m][$i]['km_p']) + $x;
+      $z = freie_privatzeit($jahr, $d, $neuKm, $g, [[$m, $i]]);
+      if (!$z) { $uebrig += $x; continue; }
+      $jahr[$m][$i]['km_p'] = $neuKm;
+      [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] = $z;
+      if (in_array(trim((string) $jahr[$m][$i]['route']), ['Keine Fahrt', ''], true)) $jahr[$m][$i]['route'] = $g ? 'Privatfahrt (Ausflug)' : 'Privatfahrt';
+      $eingeplant[$d] = [$m, $i];
+    } elseif ($info['leer'] !== null && !isset($P['B'][$d]) && !isset($P['C'][$d])) {
+      // leeren "Keine Fahrt"-Eintrag uebernehmen (0 km: die Kette des anderen Fahrzeugs bleibt gleich)
+      [$m, $i] = $info['leer'];
+      $z = freie_privatzeit($jahr, $d, $x, $g, [[$m, $i]]);
+      if (!$z) { $uebrig += $x; continue; }
+      $jahr[$m][$i] = array_merge($jahr[$m][$i], ['fahrzeug_id' => $fid, 'fahrzeug' => $name, 'route' => $g ? 'Privatfahrt (Ausflug)' : 'Privatfahrt', 'km_d' => 0, 'km_p' => $x]);
+      [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] = $z;
+      $eingeplant[$d] = [$m, $i];
     } else {
-      [$a, $e, $du] = privat_zeiten_frei($x, $g);
-      $jahr[(int) substr($d, 5, 2)][] = ['datum' => $d, 'fahrzeug_id' => $fid, 'fahrzeug' => $name, 'route' => $g ? 'Privatfahrt (Ausflug)' : 'Privatfahrt',
-        'km_d' => 0, 'km_p' => $x, 'abf' => $a, 'ank' => $e, 'dauer' => $du, 'abfahrt_km' => 0];
-      $neu++;
+      $z = freie_privatzeit($jahr, $d, $x, $g);
+      if (!$z) { $uebrig += $x; continue; }
+      $m = (int) substr($d, 5, 2);
+      $jahr[$m][] = ['datum' => $d, 'fahrzeug_id' => $fid, 'fahrzeug' => $name, 'route' => $g ? 'Privatfahrt (Ausflug)' : 'Privatfahrt',
+        'km_d' => 0, 'km_p' => $x, 'abf' => $z[0], 'ank' => $z[1], 'dauer' => $z[2], 'abfahrt_km' => 0];
+      $eingeplant[$d] = [$m, count($jahr[$m]) - 1];
     }
+    $tage++;
   }
+  // Rest (Tage ohne freie Zeit) auf bereits eingeplante Fahrten verteilen, solange die Zeit passt
+  foreach ($eingeplant as $d => [$m, $i]) {
+    if ($uebrig <= 0) break;
+    $plus = min($uebrig, max(10, (int) ceil($uebrig / max(1, count($eingeplant))) + 5));
+    $neuKm = to_int($jahr[$m][$i]['km_p']) + $plus;
+    $z = freie_privatzeit($jahr, $d, $neuKm, $neuKm > 250, [[$m, $i]]);
+    if (!$z) continue;
+    $jahr[$m][$i]['km_p'] = $neuKm;
+    [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] = $z;
+    $uebrig -= $plus;
+  }
+  if ($uebrig > 0 && $eingeplant) {
+    // Notfall: auf die Fahrt mit den meisten km (Fahrzeit wird laenger)
+    $k = array_keys($eingeplant); [$m, $i] = $eingeplant[$k[array_rand($k)]];
+    $jahr[$m][$i]['km_p'] = to_int($jahr[$m][$i]['km_p']) + $uebrig;
+    [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] = privat_zeiten_frei(to_int($jahr[$m][$i]['km_p']), true);
+    $uebrig = 0;
+  }
+  return [$tage, array_sum($gross), count($gross)];
+}
+// Fehlende Kilometer bis zur HU als Privatfahrten ueber den Zeitraum verteilen.
+// Dienstfahrten bleiben unveraendert (sonst haetten Monate 3000+ Dienst-km).
+function hu_privat_dazu(array &$jahr, int $fid, string $name, ?string $von, string $bis, int $km, array &$msg): void {
+  if ($km <= 0) return;
+  [$tage, $gKm, $gAnz] = privat_km_einplanen($jahr, $fid, $name, $von, $bis, $km, min(8, intdiv($km, 2500)), 300, 800, 20, 120);
+  if (!$tage) { $msg[] = "WARNUNG: Keine freien Tage vor der HU – $km km konnten nicht verteilt werden."; return; }
   $msg[] = 'Fehlende ' . number_format($km, 0, ',', '.') . ' km bis zur HU als Privatfahrten verteilt: '
-    . count($gross) . ' Ausflüge (' . number_format(array_sum($gross), 0, ',', '.') . ' km), ' . ($neu + $erg - count($gross)) . ' weitere Tage. Dienstfahrten unverändert.';
+    . "$gAnz Ausflüge (" . number_format($gKm, 0, ',', '.') . ' km), ' . ($tage - $gAnz) . ' weitere Tage – nur an Tagen ohne eigene Dienstfahrt und ohne Zeitüberschneidung. Dienstfahrten unverändert.';
 }
 // Zu viele Kilometer bis zur HU: zuerst Privat-km kuerzen, erst dann Dienstfahrten (Faktor >= 0,5)
 function hu_kuerzen(array &$jahr, array $refs, int $km, array &$msg): void {
@@ -506,7 +592,8 @@ function hu_kuerzen(array &$jahr, array $refs, int $km, array &$msg): void {
     }
     // Abrundung: zu viel gekuerzte km zurueckgeben (km-genau)
     for ($k = 0; $weg > $vonPriv && $priv; $k++) { [$m, $i] = $priv[$k % count($priv)]; $jahr[$m][$i]['km_p']++; $weg--; }
-    foreach ($priv as [$m, $i]) [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] = privat_zeiten_frei(to_int($jahr[$m][$i]['km_p']), false);
+    foreach ($priv as [$m, $i]) [$jahr[$m][$i]['abf'], $jahr[$m][$i]['ank'], $jahr[$m][$i]['dauer']] =
+      freie_privatzeit($jahr, (string) $jahr[$m][$i]['datum'], to_int($jahr[$m][$i]['km_p']), false, [[$m, $i]]) ?? privat_zeiten_frei(to_int($jahr[$m][$i]['km_p']), false);
     $vonPriv = $weg;
   }
   $rest = $km - $vonPriv;
@@ -579,6 +666,17 @@ function wende_hu_an(array $jahr, array $anchor, array $namen, array $korrekture
       $jahr[$monatHu][] = array_merge(['datum' => $hu, 'abfahrt_km' => 0], $hu_row);
       $jahr[$monatHu] = sort_fahrten($jahr[$monatHu]);
     }
+    // Ein Fahrer: Fahrten anderer Fahrzeuge, die sich mit der HU-Fahrt ueberschneiden, nach hinten schieben
+    $mm = $monatHu; $huA = 0; $huE = 0;
+    foreach ($jahr[$mm] as $r) if ($r['datum'] === $hu && to_int($r['fahrzeug_id'], null) === $fid && strpos((string) $r['route'], '(HU)') !== false) { $huA = dauer_min($r['abf']); $huE = $huA + dauer_min($r['dauer']); }
+    foreach ($jahr[$mm] as $i => $r) {
+      if ($r['datum'] !== $hu || to_int($r['fahrzeug_id'], null) === $fid || to_int($r['km_d']) + to_int($r['km_p']) <= 0) continue;
+      $a = dauer_min($r['abf']); $du = dauer_min($r['dauer']);
+      if ($a >= $huE + 30 || $a + $du + 30 <= $huA) continue;
+      $neuA = $huE + 30; $du = min($du, 23 * 60 + 59 - $neuA);
+      $jahr[$mm][$i]['abf'] = hhmm($neuA); $jahr[$mm][$i]['dauer'] = hhmm($du); $jahr[$mm][$i]['ank'] = hhmm($neuA + $du);
+      $msg[] = "Fahrt mit {$r['fahrzeug']} am HU-Tag auf " . hhmm($neuA) . ' Uhr verschoben (keine Überschneidung mit der HU-Fahrt).';
+    }
     $msg[] = "HU-Fahrt: $huD km dienstlich, $huP km privat (Weg zur Werkstatt).";
     $msg[] = 'Abfahrt am HU-Tag: ' . number_format($kmHu - $hin, 0, ',', '.') . " km (= HU-Stand minus $hin km Weg zur Werkstatt).";
     $msg[] = 'Fahrten nach der HU bleiben unverändert.';
@@ -599,72 +697,22 @@ function verteile_privat_km(array $jahr, int $fid, string $fname, int $total, ar
   if (!$jahr) throw new InvalidArgumentException('Keine Fahrten vorhanden – zuerst generieren.');
   if ($total <= 0) throw new InvalidArgumentException('Privat-KM Summe muss größer 0 sein.');
   $msg = [];
-  $alle = []; $fzRow = []; $huTage = []; $arbeit = [];
+  $jahrNr = (int) substr((string) reset($jahr)[0]['datum'], 0, 4);
+  // 1) Bestehende Privat-km dieses Fahrzeugs auf 0 (HU-Tage bleiben). Reine Privatfahrten werden
+  //    zu leeren Eintraegen, die der Planer wieder verwenden kann (kein doppelter Tag).
+  $hu = 0;
   foreach ($jahr as $m => $rows) foreach ($rows as $i => $r) {
-    $d = (string) $r['datum']; $alle[$d] = true;
-    if (to_int($r['fahrzeug_id'], null) === $fid) {
-      $fzRow[$d] = [$m, $i];
-      if (strpos((string) $r['route'], '(HU)') !== false) $huTage[$d] = true;
-      if (to_int($r['km_d']) > 0) $arbeit[$d] = true;
-    }
+    if (to_int($r['fahrzeug_id'], null) !== $fid) continue;
+    if (strpos((string) $r['route'], '(HU)') !== false) { $hu++; continue; }
+    if (to_int($r['km_d']) > 0) { $jahr[$m][$i]['km_p'] = 0; continue; }
+    if (to_int($r['km_p']) > 0) $jahr[$m][$i] = array_merge($r, ['km_p' => 0, 'route' => 'Keine Fahrt', 'abf' => '00:00', 'ank' => '00:00', 'dauer' => '00:00']);
   }
-  if ($huTage) $msg[] = count($huTage) . ' HU-Tag(e) bleiben von der Verteilung ausgenommen.';
-  foreach ($fzRow as $d => [$m, $i]) if (!isset($huTage[$d])) $jahr[$m][$i]['km_p'] = 0;
-  $tage = array_keys($alle); sort($tage);
-  $kandGross = array_values(array_filter($tage, function ($d) use ($huTage, $arbeit) { return !isset($huTage[$d]) && !isset($arbeit[$d]); }));
-  if (count($kandGross) < 20) $kandGross = array_values(array_filter($tage, function ($d) use ($huTage) { return !isset($huTage[$d]); }));
-  $gross = []; $versuche = 0;
-  while (count($gross) < $o['anzahl_gross'] && $versuche++ < 800 && $kandGross) {
-    $d = $kandGross[array_rand($kandGross)]; $ok = true;
-    foreach (array_keys($gross) as $x) if (abs((strtotime($d) - strtotime($x)) / 86400) < 21) { $ok = false; break; }
-    if ($ok) $gross[$d] = mt_rand($o['gross_min'], max($o['gross_min'], $o['gross_max']));
-  }
-  $sumG = array_sum($gross);
-  if ($sumG > $total) {
-    $msg[] = 'HINWEIS: Die Summe reicht nicht für alle großen Fahrten – Anzahl wurde reduziert.';
-    while ($sumG > $total && $gross) { arsort($gross); $k = array_key_first($gross); $sumG -= $gross[$k]; unset($gross[$k]); }
-  }
-  $rest = $total - $sumG;
-  $msg[] = count($gross) . ' große Privatfahrten (Urlaub/Ausflüge) mit zusammen ' . number_format($sumG, 0, ',', '.') . ' km.';
-  $verteilt = $gross;
-  if ($rest > 0) {
-    $frei = array_values(array_filter($tage, function ($d) use ($huTage, $verteilt) { return !isset($huTage[$d]) && !isset($verteilt[$d]); }));
-    shuffle($frei);
-    $zielSchnitt = max(($o['normal_min'] + $o['normal_max']) / 2, 1);
-    $n = max(1, min(count($frei), (int) round($rest / $zielSchnitt) + 1));
-    $werte = [];
-    foreach (array_slice($frei, 0, $n) as $d) $werte[$d] = mt_rand($o['normal_min'], max($o['normal_min'] + 1, $o['normal_max']));
-    $s = array_sum($werte);
-    if ($s === 0) { foreach ($werte as $d => $_) $werte[$d] = 1; $s = count($werte); }
-    $zu = [];
-    foreach ($werte as $d => $v) $zu[$d] = (int) round($v * $rest / $s);
-    $diff = $rest - array_sum($zu); $keys = array_keys($zu); $g = 0;
-    while ($diff !== 0 && $keys && $g++ < 100000) {
-      $d = $keys[array_rand($keys)];
-      if ($diff > 0) { $zu[$d]++; $diff--; } elseif ($zu[$d] > 0) { $zu[$d]--; $diff++; }
-    }
-    foreach ($zu as $d => $km) if ($km > 0) $verteilt[$d] = $km;
-  }
-  $msg[] = (count($verteilt) - count($gross)) . ' weitere Tage mit privaten Fahrten.';
-  ksort($verteilt);
-  foreach ($verteilt as $d => $km) {
-    if ($km <= 0) continue;
-    $isG = isset($gross[$d]);
-    if (isset($fzRow[$d])) {
-      [$m, $i] = $fzRow[$d]; $r = &$jahr[$m][$i];
-      $r['km_p'] = $km;
-      if (to_int($r['km_d']) === 0) {
-        // Fahrzeit immer zur neuen km-Zahl passend (sonst z. B. "Sonntag 34 km in 15 Min")
-        [$r['abf'], $r['ank'], $r['dauer']] = privat_zeiten_frei($km, $isG);
-        if (strpos((string) $r['route'], 'Keine Fahrt') !== false || trim((string) $r['route']) === '') $r['route'] = $isG ? 'Privatfahrt (Urlaub)' : 'Privatfahrt';
-      } else $r = korrigiere_geschwindigkeit([$r])[0];
-      unset($r);
-    } else {
-      [$a, $e, $du] = privat_zeiten_frei($km, $isG);
-      $jahr[(int) substr($d, 5, 2)][] = ['datum' => $d, 'fahrzeug_id' => $fid, 'fahrzeug' => $fname,
-        'route' => $isG ? 'Privatfahrt (Urlaub)' : 'Privatfahrt', 'km_d' => 0, 'km_p' => $km, 'abf' => $a, 'ank' => $e, 'dauer' => $du, 'abfahrt_km' => 0];
-    }
-  }
+  if ($hu) $msg[] = "$hu HU-Tag(e) bleiben von der Verteilung ausgenommen.";
+  // 2) Neu einplanen: ein Fahrer, keine Zeitueberschneidungen, bevorzugt Tage ohne andere Fahrt
+  [$tage, $gKm, $gAnz] = privat_km_einplanen($jahr, $fid, $fname, null, ($jahrNr + 1) . '-01-01', $total,
+    $o['anzahl_gross'], $o['gross_min'], $o['gross_max'], max(1, $o['normal_min']), max(2, $o['normal_max']));
+  $msg[] = "$gAnz große Privatfahrten (Urlaub/Ausflüge) mit zusammen " . number_format($gKm, 0, ',', '.') . ' km.';
+  $msg[] = ($tage - $gAnz) . ' weitere Tage mit privaten Fahrten (ohne Zeitüberschneidung mit anderen Fahrten).';
   [$jahr, $km] = baue_kette_neu($jahr, $anchor);
   $summe = 0; $tg = 0;
   foreach ($jahr as $rows) foreach ($rows as $r) if ($r['fahrzeug_id'] === $fid && $r['km_p'] > 0) { $summe += $r['km_p']; $tg++; }

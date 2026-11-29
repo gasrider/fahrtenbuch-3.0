@@ -308,6 +308,20 @@ try:
     d["matrix"] = [m for m in d["matrix"] if "Neumarkt" not in (m["ort_a"], m["ort_b"])] + [{"ort_a": "Neumarkt", "ort_b": "Zell am Moos", "km": 291}]
     api("matrix_save", {"matrix": d["matrix"]}, T)
 
+    def ueberschneidungen(J):
+        tag = {}
+        for rows in J["monate"].values():
+            for r in rows:
+                if r["km_d"] + r["km_p"] > 0 and r["route"] not in ("Manuell", "Falscher Monat"):
+                    tag.setdefault(r["datum"], []).append(r)
+        o = []
+        for d, l in tag.items():
+            l.sort(key=lambda r: r["abf"])
+            for a, b in zip(l, l[1:]):
+                ende = int(a["abf"][:2]) * 60 + int(a["abf"][3:]) + int(a["dauer"][:2]) * 60 + int(a["dauer"][3:])
+                if int(b["abf"][:2]) * 60 + int(b["abf"][3:]) < ende: o.append((d, a["fahrzeug"], a["abf"], a["dauer"], b["fahrzeug"], b["abf"]))
+        return o
+
     # ---------- Generator ----------
     S = {"modus": "Ganzes Jahr", "generierungs_monat": 1, "prob_werktag": 75, "prob_feiertag_urlaub": 5, "target_km_min": 1650, "target_km_max": 2000,
          "hauptfahrzeug_name": "Audi Etron", "hauptfahrzeug_anteil": 70, "anzahl_wochen": 2, "verteilung": "2x2 Wochen", "start_woche_1": "2025-04-07",
@@ -378,6 +392,8 @@ try:
     br, _, _, J4 = kette_ok(2025)
     s = sum(r["km_p"] for rows in J4["monate"].values() for r in rows if r["fahrzeug_id"] == 70)
     check(br == 0 and s == 6000, f"Privat-Summe exakt 6000 ({s}), Kette lückenlos")
+    ue = ueberschneidungen(J4)
+    check(not ue, f"Privat-KM verteilen: keine Zeitüberschneidungen ({ue[:2]})")
 
     # ---------- HU ----------
     # Fall wie beim echten Fahrtenbuch: Tacho zeigt viel MEHR als generiert (Fz 69, zwei HUs),
@@ -393,11 +409,25 @@ try:
                                   {"fahrzeug_id": 71, "datum": "2025-09-15", "km_at_hu": hu3, "werkstattort": "Mondsee", "stopps_vor_hu": "", "stopps_nach_hu": ""}]}, T)
     check(c == 200, "3 HU-Einträge gespeichert")
     vorher = [dict(r) for rows in J4["monate"].values() for r in rows]
-    dienst_vorher = {(r["datum"], r["fahrzeug_id"], r["route"]): (r["km_d"], r["dauer"]) for r in vorher if r["km_d"] > 0 and r["fahrzeug_id"] == 69}
+    dienst_vorher = {(r["datum"], r["fahrzeug_id"], r["route"]): (r["km_d"], r["dauer"]) for r in vorher
+                     if r["km_d"] > 0 and r["fahrzeug_id"] == 69 and r["datum"] not in ("2025-06-10", "2025-09-15", "2025-11-20")}  # HU-Tage: Fahrt darf verschoben werden
     c, d = api("hu_anwenden", {}, T)
     check(c == 200, "HU angewendet: " + " | ".join(m for m in d["meldungen"] if "verteilt" in m or "gekürzt" in m)[:300])
     br, _, _, J5 = kette_ok(2025)
     check(br == 0, "Kette nach HU lückenlos")
+    ue = ueberschneidungen(J5)
+    check(not ue, f"HU: keine Zeitüberschneidungen im ganzen Jahr ({len(ue)}: {ue[:2]})")
+    proTag = {}
+    for rows in J5["monate"].values():
+        for r in rows:
+            if r["km_d"] + r["km_p"] > 0 and r["route"] not in ("Manuell", "Falscher Monat"): proTag.setdefault(r["datum"], []).append(r)
+    fremd = [d for d, l in proTag.items() if len(l) > 1 and d not in ("2025-06-10", "2025-09-15", "2025-11-20")
+             and any(r["km_d"] > 0 for r in l) and any(r["km_d"] == 0 and r["fahrzeug_id"] in (69, 71) for r in l)
+             and not any(r["km_d"] > 0 and r["fahrzeug_id"] == x["fahrzeug_id"] for r in l for x in l if x["km_d"] == 0 and x is not r)]
+    check(not fremd, f"keine HU-Privatfahrt an Tagen mit Dienstfahrt eines anderen Autos ({fremd[:3]})")
+    c, P = api("jahr_get", query={"jahr": 2025}, token=T)
+    zu = [f for v in P["flags"].values() for f in v if "Zeitüberschneidung" in f and not f.startswith(("30.04.2025", "15.03.2025"))]
+    check(not zu, f"Prüfung meldet keine Zeitüberschneidung außer bei den Test-Handeinträgen ({zu[:2]})")
     alle = [r for rows in J5["monate"].values() for r in rows]
     hus = sorted([r for r in alle if "(HU)" in r["route"]], key=lambda r: r["datum"])
     hin = [int(x) for x in re.findall(r"minus (\d+) km Weg", " ".join(d["meldungen"]))]
