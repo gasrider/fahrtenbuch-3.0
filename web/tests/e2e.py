@@ -322,6 +322,14 @@ try:
                 if int(b["abf"][:2]) * 60 + int(b["abf"][3:]) < ende: o.append((d, a["fahrzeug"], a["abf"], a["dauer"], b["fahrzeug"], b["abf"]))
         return o
 
+    def doppelte_tage(J):
+        tag = {}
+        for rows in J["monate"].values():
+            for r in rows:
+                if r["km_d"] + r["km_p"] > 0: tag.setdefault(r["datum"], []).append(r)
+        manuell = {r["datum"] for l in tag.values() for r in l if r["route"] in ("Manuell", "Falscher Monat")}
+        return [(d, [(r["fahrzeug"], r["route"][:20]) for r in l]) for d, l in sorted(tag.items()) if len(l) > 1 and d not in manuell]
+
     # ---------- Generator ----------
     S = {"modus": "Ganzes Jahr", "generierungs_monat": 1, "prob_werktag": 75, "prob_feiertag_urlaub": 5, "target_km_min": 1650, "target_km_max": 2000,
          "hauptfahrzeug_name": "Audi Etron", "hauptfahrzeug_anteil": 70, "anzahl_wochen": 2, "verteilung": "2x2 Wochen", "start_woche_1": "2025-04-07",
@@ -394,6 +402,8 @@ try:
     check(br == 0 and s == 6000, f"Privat-Summe exakt 6000 ({s}), Kette lückenlos")
     ue = ueberschneidungen(J4)
     check(not ue, f"Privat-KM verteilen: keine Zeitüberschneidungen ({ue[:2]})")
+    dt = doppelte_tage(J4)
+    check(not dt, f"Privat-KM verteilen: pro Tag genau ein Eintrag ({len(dt)}: {dt[:2]})")
 
     # ---------- HU ----------
     # Fall wie beim echten Fahrtenbuch: Tacho zeigt viel MEHR als generiert (Fz 69, zwei HUs),
@@ -417,17 +427,14 @@ try:
     check(br == 0, "Kette nach HU lückenlos")
     ue = ueberschneidungen(J5)
     check(not ue, f"HU: keine Zeitüberschneidungen im ganzen Jahr ({len(ue)}: {ue[:2]})")
-    proTag = {}
-    for rows in J5["monate"].values():
-        for r in rows:
-            if r["km_d"] + r["km_p"] > 0 and r["route"] not in ("Manuell", "Falscher Monat"): proTag.setdefault(r["datum"], []).append(r)
-    fremd = [d for d, l in proTag.items() if len(l) > 1 and d not in ("2025-06-10", "2025-09-15", "2025-11-20")
-             and any(r["km_d"] > 0 for r in l) and any(r["km_d"] == 0 and r["fahrzeug_id"] in (69, 71) for r in l)
-             and not any(r["km_d"] > 0 and r["fahrzeug_id"] == x["fahrzeug_id"] for r in l for x in l if x["km_d"] == 0 and x is not r)]
-    check(not fremd, f"keine HU-Privatfahrt an Tagen mit Dienstfahrt eines anderen Autos ({fremd[:3]})")
+    dt = doppelte_tage(J5)
+    check(not dt, f"HU: pro Tag genau ein Eintrag, auch am HU-Tag ({len(dt)}: {dt[:2]})")
+    dsum = lambda J: sum(r["km_d"] for rows in J["monate"].values() for r in rows if "(HU)" not in r["route"])
+    check(abs(dsum(J5) - dsum(J4)) <= 400, f"Dienst-km gesamt bleiben (vorher {dsum(J4)}, nachher {dsum(J5)} – Differenz = ersetzte Fahrten an HU-Tagen)")
     c, P = api("jahr_get", query={"jahr": 2025}, token=T)
-    zu = [f for v in P["flags"].values() for f in v if "Zeitüberschneidung" in f and not f.startswith(("30.04.2025", "15.03.2025"))]
-    check(not zu, f"Prüfung meldet keine Zeitüberschneidung außer bei den Test-Handeinträgen ({zu[:2]})")
+    zu = [f for v in P["flags"].values() for f in v if ("Zeitüberschneidung" in f or "am selben Tag" in f) and not f.startswith(("30.04.2025", "15.03.2025"))]
+    check(not zu, f"Prüfung meldet keine doppelten Tage/Überschneidungen außer bei den Test-Handeinträgen ({zu[:2]})")
+    check(any("30.04.2025" in f and "am selben Tag" in f for v in P["flags"].values() for f in v), "Prüfung meldet den von Hand doppelt belegten Tag")
     alle = [r for rows in J5["monate"].values() for r in rows]
     hus = sorted([r for r in alle if "(HU)" in r["route"]], key=lambda r: r["datum"])
     hin = [int(x) for x in re.findall(r"minus (\d+) km Weg", " ".join(d["meldungen"]))]
@@ -439,7 +446,8 @@ try:
                  for k in [(r["datum"], r["fahrzeug_id"], r["route"])] if k in dienst_vorher and dienst_vorher[k] != (r["km_d"], r["dauer"]) for v in [dienst_vorher[k]]]
     check(not geaendert, f"Fz 69 (Tacho mehr): Dienstfahrten (km + Fahrzeit) unverändert ({len(dienst_vorher)} geprüft, geändert: {geaendert[:3]})")
     neue = [r for r in alle if r["fahrzeug_id"] == 69 and r["km_p"] > 0 and r["datum"] < "2025-11-20"]
-    check(all(r["km_d"] == 0 or "(HU)" in r["route"] or "Büro" in r["route"] for r in neue), "Mehr-km nur als Privatfahrten")
+    verlegt = {"%s-%s-%s" % (x[6:10], x[3:5], x[0:2]) for x in re.findall(r"auf den (\d\d\.\d\d\.\d{4}) verlegt", " ".join(d["meldungen"]))}
+    check(all(r["km_d"] == 0 or "(HU)" in r["route"] or "Büro" in r["route"] or r["datum"] in verlegt for r in neue), "Mehr-km nur als Privatfahrten")
     priv_m = {}
     for r in alle:
         if r["fahrzeug_id"] == 69 and r["datum"] < "2025-06-10": priv_m[r["datum"][5:7]] = priv_m.get(r["datum"][5:7], 0) + r["km_p"]
