@@ -425,11 +425,24 @@ async function viewGen(main) {
 async function viewFz(main) {
   const D = await api('fz_get');
   const fzGrid = grid([
-    { key: 'id', label: 'ID', type: 'ro' }, { key: 'bezeichnung', label: 'Bezeichnung', width: '140px' }, { key: 'kennzeichen', label: 'Kennzeichen', width: '100px' },
+    { key: 'id', label: 'ID', type: 'ro', show: r => r.id || 'neu' }, { key: 'bezeichnung', label: 'Bezeichnung', width: '140px' }, { key: 'kennzeichen', label: 'Kennzeichen', width: '100px' },
     { key: 'start_km_vorjahr', label: 'Start-KM (Vorjahr)', type: 'number', width: '100px' }, { key: 'privat_km_min', label: 'Privat min. km', type: 'number', width: '70px' },
     { key: 'privat_km_max', label: 'Privat max. km', type: 'number', width: '70px' }, { key: 'dienstlich_quote', label: 'Dienstlich %', type: 'number', width: '60px' },
-  ], D.fahrzeuge, { neu: () => ({ privat_km_min: 5, privat_km_max: 20, dienstlich_quote: 90, start_km_vorjahr: 0 }) });
-  const fzOpts = () => D.fahrzeuge.map(f => [f.id, `${f.bezeichnung} (${f.kennzeichen})`]);
+  ], D.fahrzeuge, { neu: () => ({ privat_km_min: 5, privat_km_max: 20, dienstlich_quote: 90, start_km_vorjahr: 0 }),
+    onchange: () => zrGrid.set(zrGrid.get()) }); // neue Fahrzeuge sofort im Zeitraum-Dropdown
+  // Gespeicherte Fahrzeuge (ID) + noch nicht gespeicherte (Schluessel "neu:<Bezeichnung>")
+  const fzOpts = () => [
+    ...D.fahrzeuge.map(f => [f.id, `${f.bezeichnung} (${f.kennzeichen})`]),
+    ...fzGrid.get().filter(f => !f.id && String(f.bezeichnung || '').trim()).map(f => ['neu:' + String(f.bezeichnung).trim(), `${String(f.bezeichnung).trim()} (${f.kennzeichen || ''}) – neu`])];
+  // Fahrzeuge speichern und "neu:"-Zuordnungen in den Zeitraeumen auf die neuen IDs umstellen
+  const speichereFz = async () => {
+    const d = await api('fz_save', { fahrzeuge: fzGrid.get() });
+    D.fahrzeuge = d.fahrzeuge; fzGrid.set(d.fahrzeuge);
+    const ids = new Map(d.fahrzeuge.map(f => [String(f.bezeichnung).trim().toLowerCase(), f.id]));
+    const z = zrGrid.get().map(r => String(r.fahrzeug_id ?? '').startsWith('neu:') ? { ...r, fahrzeug_id: ids.get(String(r.fahrzeug_id).slice(4).trim().toLowerCase()) ?? '' } : r);
+    zrGrid.set(z);
+    return z;
+  };
   const zrGrid = grid([{ key: 'fahrzeug_id', label: 'Fahrzeug', type: 'select', options: fzOpts }, { key: 'von', label: 'Von', type: 'date' }, { key: 'bis', label: 'Bis', type: 'date' }], D.zeitraeume);
   let filter = '';
   const ortGrid = grid([{ key: 'ort', label: 'Ort', width: '200px' }, { key: 'km_einfach', label: 'km einfach vom Wohnort', type: 'number', width: '90px' }], D.orte, { neu: () => ({ ort: '', km_einfach: 0 }) });
@@ -437,7 +450,12 @@ async function viewFz(main) {
   const mxFilter = h('input', { placeholder: 'Ort suchen…', oninput: e => { filter = e.target.value.toLowerCase(); mxGrid.set(alleMx().filter(r => !filter || (r.ort_a + ' ' + r.ort_b).toLowerCase().includes(filter))); } });
   let mxAlle = D.matrix.map(r => ({ ...r }));
   const alleMx = () => { const sicht = new Map(mxGrid.get().map(r => [r.ort_a + '|' + r.ort_b, r])); return mxAlle.map(r => sicht.get(r.ort_a + '|' + r.ort_b) || r); };
-  const save = (btn, fn) => h('button', { class: 'btn pri', onclick: e => busy(e.target, fn) }, btn);
+  // Speichern-Knopf mit Fehlermeldung, die stehen bleibt (nicht nur kurz eingeblendet)
+  const save = (label, fn) => {
+    const out = h('div');
+    const b = h('button', { class: 'btn pri', onclick: () => { out.replaceChildren(); busy(b, fn).catch(e => out.replaceChildren(msg('err', e.message))); } }, label);
+    return h('div', { style: 'display:grid;gap:8px' }, h('div', {}, b), out);
+  };
   const imp = (label, art, accept, fn) => { const b = h('button', { class: 'btn sm', type: 'button', onclick: () => busy(b, async () => { const d = await upload(art, accept); if (d) fn(d); }) }, label); return b; };
   // Online-Distanzen
   const zusatz = h('input', { placeholder: 'z. B. Werkstätten, kommagetrennt' });
@@ -506,13 +524,18 @@ async function viewFz(main) {
         fzGrid.set(d.fahrzeuge.map(f => ({ ...f, id: alt.get(f.bezeichnung.trim().toLowerCase()) ?? '' })));
         toast('Fahrzeuge aus Excel geladen – noch NICHT gespeichert.');
       })),
-      fzGrid.el, h('div', {}, save('Fahrzeuge speichern', async () => { const d = await api('fz_save', { fahrzeuge: fzGrid.get() }); D.fahrzeuge = d.fahrzeuge; fzGrid.set(d.fahrzeuge); zrGrid.set(d.zeitraeume); toast('Fahrzeuge gespeichert.'); }))),
-    h('div', { class: 'card' }, h('h2', {}, 'Nutzungszeiträume'), h('p', { class: 'hint' }, 'Welches Fahrzeug wann zur Verfügung stand. Der Generator wählt pro Tag nur aus gültigen Fahrzeugen.'),
+      fzGrid.el, h('div', {}, save('Fahrzeuge speichern', async () => { await speichereFz(); toast('Fahrzeuge gespeichert – neue Fahrzeuge haben jetzt eine ID.'); }))),
+    h('div', { class: 'card' }, h('h2', {}, 'Nutzungszeiträume'), h('p', { class: 'hint' }, 'Welches Fahrzeug wann zur Verfügung stand. Der Generator wählt pro Tag nur aus gültigen Fahrzeugen. Neu angelegte Fahrzeuge sind sofort wählbar (mit „neu“ markiert) und werden beim Speichern der Zeiträume automatisch mitgespeichert.'),
       h('div', {}, imp('Fahrzeug-Zeitraeume.xlsx laden', 'zeitraeume', '.xlsx,.csv', d => {
         zrGrid.set(d.zeitraeume); const offen = d.zeitraeume.filter(z => !z.fahrzeug_id).length;
         toast(offen ? `${offen} Zeile(n) ohne Fahrzeug-Zuordnung – bitte im Dropdown wählen und speichern.` : 'Zeiträume geladen – noch NICHT gespeichert.');
       })),
-      zrGrid.el, h('div', {}, save('Zeiträume speichern', async () => { const d = await api('zr_save', { zeitraeume: zrGrid.get() }); zrGrid.set(d.zeitraeume); toast('Zeiträume gespeichert.'); }))),
+      zrGrid.el, h('div', {}, save('Zeiträume speichern', async () => {
+        // Neue (noch nicht gespeicherte) Fahrzeuge zuerst speichern, damit sie eine ID bekommen
+        let z = zrGrid.get();
+        if (fzGrid.get().some(f => !f.id && String(f.bezeichnung || '').trim()) || z.some(r => String(r.fahrzeug_id ?? '').startsWith('neu:'))) z = await speichereFz();
+        const d = await api('zr_save', { zeitraeume: z }); zrGrid.set(d.zeitraeume); toast('Zeiträume gespeichert.');
+      }))),
     h('div', { class: 'card' }, h('h2', {}, 'Orte & Distanzen'), h('p', { class: 'hint' }, 'Pro Ort die einfache Strecke vom Wohnort. Wird bei der Online-Berechnung automatisch gefüllt.'),
       h('div', {}, imp('Orte.xlsx / Orte.csv laden', 'orte', '.xlsx,.csv', d => {
         const vorh = new Set(ortGrid.get().map(o => o.ort.trim().toLowerCase()));

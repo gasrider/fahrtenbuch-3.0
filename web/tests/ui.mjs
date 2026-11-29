@@ -60,6 +60,28 @@ for (const [name, opts] of [['desktop', { viewport: { width: 1400, height: 950 }
     await p.locator('nav').getByRole('button', { name: 'Fahrzeuge & Orte', exact: true }).click();
     await p.getByText('Orte-Check', { exact: true }).waitFor();
     ok(await p.getByText('Verwendet in').count() > 0, 'Orte-Check mit Spalte „Verwendet in“');
+    // Neues Fahrzeug: ohne eigenes Speichern direkt im Zeitraum waehlbar, "Zeitraeume speichern" vergibt die ID
+    await p.locator('nav').getByRole('button', { name: 'Fahrzeuge & Orte', exact: true }).click();
+    await p.getByRole('button', { name: 'Fahrzeuge speichern' }).waitFor();
+    const fzCard = p.locator('.card', { has: p.getByRole('heading', { name: 'Fahrzeuge', exact: true }) });
+    await fzCard.getByRole('button', { name: '+ Zeile' }).click();
+    const neuZ = fzCard.locator('tbody tr').last();
+    ok((await neuZ.locator('td.ro').first().innerText()) === 'neu', 'neues Fahrzeug zeigt „neu“ in der ID-Spalte');
+    await neuZ.getByLabel('Bezeichnung').fill('Audi Testwagen');
+    await neuZ.getByLabel('Kennzeichen').fill('VB-TEST1');
+    const zrCard = p.locator('.card', { has: p.getByRole('heading', { name: 'Nutzungszeiträume' }) });
+    await zrCard.getByRole('button', { name: '+ Zeile' }).click();
+    const zz = zrCard.locator('tbody tr').last();
+    const opts = await zz.locator('select option').allInnerTexts();
+    ok(opts.some(o => o.includes('Audi Testwagen') && o.includes('neu')), 'neues Fahrzeug sofort im Zeitraum wählbar');
+    await zz.locator('select').selectOption({ label: opts.find(o => o.includes('Audi Testwagen')) });
+    await zz.getByLabel('Von').fill('2025-07-18'); await zz.getByLabel('Bis').fill('2025-11-18');
+    await p.getByRole('button', { name: 'Zeiträume speichern' }).click();
+    await p.getByText('Zeiträume gespeichert.').waitFor({ timeout: 15000 });
+    const ids = await fzCard.locator('tbody tr').last().locator('td.ro').first().innerText();
+    ok(/^\d+$/.test(ids), 'Fahrzeug hat nach „Zeiträume speichern“ eine ID: ' + ids);
+    const sel = await zrCard.locator('tbody tr').last().locator('select').inputValue();
+    ok(sel === ids, `Zeitraum gehört zum neuen Fahrzeug (${sel})`);
     // Stammdaten speichern
     await p.locator('nav').getByRole('button', { name: 'Stammdaten', exact: true }).click();
     await p.getByRole('button', { name: 'Stammdaten speichern' }).click();
